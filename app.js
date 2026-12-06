@@ -58,18 +58,17 @@ const fatalTitle   = $("fatal-title");
 const fatalMessage = $("fatal-message");
 const toastStack   = $("toast-stack");
 
-let currentUser   = null;
-let privateKey    = null;
-let publicKeyJwk  = null;
-let ownerUid      = null;
-let ownerPubKey   = null;
-let aesKey        = null;
-let chatLocked    = false;
-let unsubMessages = null;
-let unsubConfig   = null;
-const renderedIds = new Set();
+let currentUser    = null;
+let privateKey     = null;
+let publicKeyJwk   = null;
+let aesKey         = null;
+let chatLocked     = false;
+let isUnlocking    = false;   // guards the auth listener
+let unsubMessages  = null;
+let unsubConfig    = null;
+const renderedIds  = new Set();
 
-/* ---------------- UI helpers ---------------- */
+/* ---------------- UI ---------------- */
 function showToast(msg, isErr = false) {
   const t = document.createElement("div");
   t.className = "toast" + (isErr ? " toast--err" : "");
@@ -112,9 +111,7 @@ function normalizeCode(raw) {
 
 async function generateKeyPair() {
   return crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveKey", "deriveBits"]
+    { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]
   );
 }
 
@@ -136,9 +133,7 @@ async function importPublicJwk(jwk) {
 
 async function deriveAesKey(privateKeyObj, publicKeyObj) {
   const bits = await crypto.subtle.deriveBits(
-    { name: "ECDH", public: publicKeyObj },
-    privateKeyObj,
-    256
+    { name: "ECDH", public: publicKeyObj }, privateKeyObj, 256
   );
   return crypto.subtle.importKey(
     "raw", new Uint8Array(bits), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]
@@ -213,10 +208,12 @@ function getDeviceId() {
   return id;
 }
 
-/* ---------------- Access flow ---------------- */
+/* ---------------- Access ---------------- */
 accessForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   accessError.textContent = "";
+  accessSubmit.classList.remove("is-loading");
+
   const raw = accessCode.value.trim();
   const code = normalizeCode(raw);
   if (code.length < 16) {
@@ -226,23 +223,37 @@ accessForm.addEventListener("submit", async (e) => {
 
   accessSubmit.classList.add("is-loading");
   accessSubmit.disabled = true;
+  isUnlocking = true;
 
   try {
     await handleAccessCode(code);
   } catch (err) {
     console.error(err);
+    isUnlocking = false;
     accessSubmit.classList.remove("is-loading");
     accessSubmit.disabled = false;
-    accessError.textContent = err.message || "Unable to unlock.";
+
+    if (err.code === "auth/operation-not-allowed") {
+      accessError.textContent = "Email/Password sign-in is disabled. Enable it in Firebase Console.";
+    } else if (err.code === "auth/network-request-failed") {
+      accessError.textContent = "Network error. Check your connection.";
+    } else {
+      accessError.textContent = err.message || "Unable to unlock.";
+    }
   }
 });
 
 async function handleAccessCode(normalizedCode) {
   const codeHash = await sha256Hex(normalizedCode);
 
-  // 1) Locate the access code document (we use the hash as docId)
+  // 1) Look up access code document by hash
   const codeRef = doc(db, "accessCodes", codeHash);
-  const codeSnap = await getDoc(codeRef);
+  let codeSnap;
+  try {
+    codeSnap = await getDoc(codeRef);
+  } catch (err) {
+    throw new Error("Cannot read access codes. Check Firestore rules.");
+  }
 
   if (!codeSnap.exists()) {
     throw new Error("This access code is not valid.");
@@ -253,15 +264,19 @@ async function handleAccessCode(normalizedCode) {
     throw new Error("This access code has been revoked.");
   }
 
-  // 2) Sign in or create the synthetic account tied to this code
+  // 2) Sign in / create synthetic account
   const email = `${codeHash.slice(0, 24)}@enigma.local`;
-  const password = codeHash; // deterministic — never exposed to the user
+  const password = codeHash;
 
   let cred;
   try {
     cred = await signInWithEmailAndPassword(auth, email, password);
   } catch (err) {
-    if (err.code === "auth/user-not-found" || err.code === "auth/invalid-credential") {
+    if (
+      err.code === "auth/user-not-found" ||
+      err.code === "auth/invalid-credential" ||
+      err.code === "auth/wrong-password"
+    ) {
       cred = await createUserWithEmailAndPassword(auth, email, password);
     } else {
       throw err;
@@ -269,8 +284,9 @@ async function handleAccessCode(normalizedCode) {
   }
 
   const uid = cred.user.uid;
+  currentUser = cred.user;
 
-  // 3) Load or create ECDH keys for this user (stored locally)
+  // 3) ECDH keys
   let keys = await loadKeyPair();
   if (!keys) {
     const kp = await generateKeyPair();
@@ -279,11 +295,10 @@ async function handleAccessCode(normalizedCode) {
     await storeKeyPair(privJwk, pubJwk);
     keys = { privJwk, pubJwk };
   }
-
   privateKey   = await importPrivateJwk(keys.privJwk);
   publicKeyJwk = keys.pubJwk;
 
-  // 4) Persist public key + device id in users/{uid}
+  // 4) Persist user record
   const userRef = doc(db, "users", uid);
   const userSnap = await getDoc(userRef);
   const deviceId = getDeviceId();
@@ -313,17 +328,15 @@ async function handleAccessCode(normalizedCode) {
     }
   }
 
-  // 5) Mark the code as used (first time only)
+  // 5) Mark code as used
   if (!codeData.usedBy) {
-    await setDoc(codeRef, {
-      usedBy: uid,
-      usedAt: serverTimestamp()
-    }, { merge: true });
+    await setDoc(codeRef, { usedBy: uid, usedAt: serverTimestamp() }, { merge: true });
   }
 
-  // 6) Transition to chat
+  // 6) Enter chat
   accessSubmit.classList.remove("is-loading");
   accessSubmit.disabled = false;
+  isUnlocking = false;
   showScreen("chat");
   setConnection("wait", "Connecting");
 
@@ -331,84 +344,47 @@ async function handleAccessCode(normalizedCode) {
 }
 
 /* ---------------- Conversation ---------------- */
-async function loadOwnerAndConfig() {
-  const cfgSnap = await getDoc(doc(db, "config", "main"));
-  if (!cfgSnap.exists()) {
-    throw new Error("Configuration missing.");
-  }
-  const cfg = cfgSnap.data();
-
-  if (cfg.maintenance) {
-    overlayMaint.hidden = false;
-    throw new Error("maintenance");
-  }
-
-  chatLocked = !!cfg.locked;
-  lockedBadge.classList.toggle("badge--hidden", !chatLocked);
-  lockBar.hidden = !chatLocked;
-  messageInput.disabled = chatLocked;
-  sendBtn.disabled = chatLocked;
-
-  if (cfg.chatTitle) {
-    chatTitle.textContent = cfg.chatTitle;
-    $("peer-initial").textContent = cfg.chatTitle.trim().charAt(0).toUpperCase();
-  }
-
-  if (cfg.announcement) {
-    announcement.textContent = cfg.announcement;
-    announcement.hidden = false;
-  }
-
-  ownerUid = cfg.ownerUid || null;
-  if (!ownerUid) {
-    throw new Error("Owner is not configured yet.");
-  }
-
-  const ownerSnap = await getDoc(doc(db, "users", ownerUid));
-  if (!ownerSnap.exists() || !ownerSnap.data().publicKey) {
-    throw new Error("Owner public key missing.");
-  }
-  ownerPubKey = await importPublicJwk(ownerSnap.data().publicKey);
-  aesKey = await deriveAesKey(privateKey, ownerPubKey);
-}
-
 async function startConversation() {
-  try {
-    await loadOwnerAndConfig();
-  } catch (err) {
-    if (err.message === "maintenance") {
-      showToast("Service under maintenance.", true);
-      return;
-    }
-    fatalTitle.textContent = "Setup Error";
-    fatalMessage.textContent = err.message;
-    overlayFatal.hidden = false;
-    return;
-  }
-
-  // Live config
+  // Live config listener (always)
+  if (unsubConfig) unsubConfig();
   unsubConfig = onSnapshot(doc(db, "config", "main"), (snap) => {
     if (!snap.exists()) return;
     const cfg = snap.data();
+
     overlayMaint.hidden = !cfg.maintenance;
+
     chatLocked = !!cfg.locked;
     lockedBadge.classList.toggle("badge--hidden", !chatLocked);
     lockBar.hidden = !chatLocked;
     messageInput.disabled = chatLocked;
     sendBtn.disabled = chatLocked;
+
     if (cfg.chatTitle) {
       chatTitle.textContent = cfg.chatTitle;
       $("peer-initial").textContent = cfg.chatTitle.trim().charAt(0).toUpperCase();
     }
+
     if (cfg.announcement) {
       announcement.textContent = cfg.announcement;
       announcement.hidden = false;
     } else {
       announcement.hidden = true;
     }
+
+    // If the owner UID appears later, derive AES key
+    if (cfg.ownerUid && !aesKey) {
+      deriveAesFromOwner(cfg.ownerUid).catch((e) => {
+        console.warn("owner key not ready:", e.message);
+        setConnection("wait", "Waiting for owner");
+      });
+    }
+  }, (err) => {
+    console.error(err);
+    setConnection("off", "Config error");
   });
 
-  // Live messages
+  // Live messages listener (always)
+  if (unsubMessages) unsubMessages();
   const q = query(
     collection(db, "messages"),
     orderBy("createdAt", "asc"),
@@ -416,31 +392,51 @@ async function startConversation() {
   );
   unsubMessages = onSnapshot(q, async (snap) => {
     const additions = [];
-
     snap.docChanges().forEach((change) => {
       const id = change.doc.id;
-      if (change.type === "removed") {
-        removeMessageElement(id);
-      } else if (change.type === "added") {
-        additions.push({ id, data: change.doc.data() });
-      }
+      if (change.type === "removed") removeMessageElement(id);
+      else if (change.type === "added") additions.push({ id, data: change.doc.data() });
     });
 
     for (const item of additions) {
       await renderMessage(item.id, item.data);
     }
 
-    setConnection("on", "Connected");
-    if (renderedIds.size === 0) {
-      emptyState.classList.remove("is-hidden");
-    }
+    if (aesKey) setConnection("on", "Connected");
+    else setConnection("wait", "Waiting for owner");
+
+    if (renderedIds.size === 0) emptyState.classList.remove("is-hidden");
   }, (err) => {
     console.error(err);
     setConnection("off", "Disconnected");
   });
+
+  // Try to derive AES key immediately (may fail if owner hasn't logged in yet)
+  try {
+    const cfgSnap = await getDoc(doc(db, "config", "main"));
+    if (cfgSnap.exists() && cfgSnap.data().ownerUid) {
+      await deriveAesFromOwner(cfgSnap.data().ownerUid);
+      setConnection("on", "Connected");
+    } else {
+      setConnection("wait", "Waiting for owner");
+    }
+  } catch (err) {
+    console.warn("Could not derive AES key yet:", err.message);
+    setConnection("wait", "Waiting for owner");
+  }
 }
 
-/* ---------------- Rendering ---------------- */
+async function deriveAesFromOwner(ownerUid) {
+  if (!privateKey) throw new Error("Private key not ready.");
+  const ownerSnap = await getDoc(doc(db, "users", ownerUid));
+  if (!ownerSnap.exists() || !ownerSnap.data().publicKey) {
+    throw new Error("Owner public key not published yet.");
+  }
+  const ownerPub = await importPublicJwk(ownerSnap.data().publicKey);
+  aesKey = await deriveAesKey(privateKey, ownerPub);
+}
+
+/* ---------------- Render ---------------- */
 async function renderMessage(id, data) {
   if (renderedIds.has(id)) return;
   renderedIds.add(id);
@@ -467,10 +463,15 @@ async function renderMessage(id, data) {
 
   requestAnimationFrame(() => wrap.classList.add("is-settled"));
 
-  if (data.ciphertext && data.iv && aesKey) {
-    const plain = await decryptText(data.ciphertext, data.iv, aesKey);
-    textNode.textContent = plain !== null ? plain : "[unable to decrypt]";
-    if (plain === null) textNode.style.color = "var(--txt-3)";
+  if (data.ciphertext && data.iv) {
+    if (aesKey) {
+      const plain = await decryptText(data.ciphertext, data.iv, aesKey);
+      textNode.textContent = plain !== null ? plain : "[unable to decrypt]";
+      if (plain === null) textNode.style.color = "var(--txt-3)";
+    } else {
+      textNode.textContent = "[encrypted]";
+      textNode.style.color = "var(--txt-3)";
+    }
   }
 
   emptyState.classList.add("is-hidden");
@@ -504,13 +505,17 @@ messageInput.addEventListener("input", () => {
 
 composerForm.addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!currentUser || chatLocked || !aesKey) return;
+  if (!currentUser) return;
+  if (chatLocked) return showToast("Conversation is locked.", true);
+  if (!aesKey)   return showToast("Waiting for the owner. Try again shortly.", true);
+
   const text = messageInput.value.trim();
   if (!text) return;
 
   sendBtn.classList.add("is-sending");
   setTimeout(() => sendBtn.classList.remove("is-sending"), 500);
 
+  const saved = messageInput.value;
   messageInput.value = "";
   messageInput.style.height = "auto";
 
@@ -525,12 +530,26 @@ composerForm.addEventListener("submit", async (e) => {
     });
   } catch (err) {
     console.error(err);
-    showToast("Failed to send message.", true);
+    messageInput.value = saved; // restore on failure
+    showToast("Failed to send: " + err.message, true);
   }
 });
 
-/* ---------------- Auth ---------------- */
+/* ---------------- Auth listener (guarded) ---------------- */
 onAuthStateChanged(auth, (user) => {
   currentUser = user;
-  if (!user) showScreen("access");
+
+  // Only react when a session is restored AND the user was already unlocking.
+  // If we're on the access screen and no code was submitted, stay there.
+  if (!user) {
+    showScreen("access");
+    return;
+  }
+
+  // If user is signed in but we never unlocked (no AES key), force back to access
+  // unless the unlock flow is currently in progress.
+  if (!isUnlocking && !aesKey) {
+    // A stale session — sign out so the user can enter the code cleanly.
+    signOut(auth).catch(() => {});
+  }
 });
