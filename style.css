@@ -54,9 +54,9 @@ button, input, textarea { font: inherit; color: inherit; }
   -webkit-mask-image: radial-gradient(ellipse at center, #000 30%, transparent 75%);
   animation: gridDrift 32s linear infinite;
 }
-@keyframes gridDrift { from { transform: translate3d(0,0,0); } to { transform: translate3d(48px,48px,0); } }
+@keyframes gridDrift { to { transform: translate3d(48px, 48px, 0); } }
 
-.bg-glow { position: absolute; border-radius: 50%; filter: blur(90px); opacity: .35; will-change: transform, opacity; }
+.bg-glow { position: absolute; border-radius: 50%; filter: blur(90px); opacity: .35; }
 .bg-glow--one { width: 520px; height: 520px; background: #1e3fa8; top: -180px; left: -140px; animation: floatA 14s ease-in-out infinite; }
 .bg-glow--two { width: 420px; height: 420px; background: #0b2a6b; bottom: -160px; right: -120px; animation: floatB 18s ease-in-out infinite; }
 @keyframes floatA { 0%,100% { transform: translate3d(0,0,0); opacity:.30 } 50% { transform: translate3d(40px,30px,0); opacity:.45 } }
@@ -86,6 +86,7 @@ button, input, textarea { font: inherit; color: inherit; }
 }
 .screen.is-active { opacity: 1; visibility: visible; transform: none; transition-delay: 0s; }
 
+/* ACCESS */
 .screen--access { align-items: center; justify-content: center; padding: 24px; }
 .access-card {
   width: min(420px, 100%);
@@ -130,7 +131,7 @@ button, input, textarea { font: inherit; color: inherit; }
 }
 .input--code {
   font-family: 'SF Mono', ui-monospace, Menlo, Consolas, monospace;
-  letter-spacing: .5em; text-indent: .25em; font-size: 16px; text-align: center;
+  letter-spacing: .3em; text-indent: .15em; font-size: 16px; text-align: center;
 }
 
 .hint { margin: 2px 0 4px; font-size: 12px; color: var(--txt-3); line-height: 1.5; }
@@ -166,6 +167,7 @@ button, input, textarea { font: inherit; color: inherit; }
 .btn.is-loading .btn-spinner { opacity: 1; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* CHAT */
 .screen--chat { display: flex; flex-direction: column; }
 .chat-header { flex: 0 0 auto; padding-top: env(safe-area-inset-top); }
 .chat-header-inner {
