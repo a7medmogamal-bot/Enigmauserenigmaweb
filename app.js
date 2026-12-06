@@ -62,8 +62,9 @@ let currentUser    = null;
 let privateKey     = null;
 let publicKeyJwk   = null;
 let aesKey         = null;
+let ownerUid       = null;
 let chatLocked     = false;
-let isUnlocking    = false;   // guards the auth listener
+let isUnlocking    = false;
 let unsubMessages  = null;
 let unsubConfig    = null;
 const renderedIds  = new Set();
@@ -246,25 +247,7 @@ accessForm.addEventListener("submit", async (e) => {
 async function handleAccessCode(normalizedCode) {
   const codeHash = await sha256Hex(normalizedCode);
 
-  // 1) Look up access code document by hash
-  const codeRef = doc(db, "accessCodes", codeHash);
-  let codeSnap;
-  try {
-    codeSnap = await getDoc(codeRef);
-  } catch (err) {
-    throw new Error("Cannot read access codes. Check Firestore rules.");
-  }
-
-  if (!codeSnap.exists()) {
-    throw new Error("This access code is not valid.");
-  }
-
-  const codeData = codeSnap.data();
-  if (codeData.banned === true) {
-    throw new Error("This access code has been revoked.");
-  }
-
-  // 2) Sign in / create synthetic account
+  // 1) Sign in / create synthetic account FIRST
   const email = `${codeHash.slice(0, 24)}@enigma.local`;
   const password = codeHash;
 
@@ -286,7 +269,28 @@ async function handleAccessCode(normalizedCode) {
   const uid = cred.user.uid;
   currentUser = cred.user;
 
-  // 3) ECDH keys
+  // 2) Verify access code (auth context is now active)
+  const codeRef = doc(db, "accessCodes", codeHash);
+  let codeSnap;
+  try {
+    codeSnap = await getDoc(codeRef);
+  } catch (err) {
+    await signOut(auth);
+    throw new Error("Cannot read access code. Check Firestore rules.");
+  }
+
+  if (!codeSnap.exists()) {
+    await signOut(auth);
+    throw new Error("This access code is not valid.");
+  }
+
+  const codeData = codeSnap.data();
+  if (codeData.banned === true) {
+    await signOut(auth);
+    throw new Error("This access code has been revoked.");
+  }
+
+  // 3) ECDH keys (local)
   let keys = await loadKeyPair();
   if (!keys) {
     const kp = await generateKeyPair();
@@ -298,7 +302,7 @@ async function handleAccessCode(normalizedCode) {
   privateKey   = await importPrivateJwk(keys.privJwk);
   publicKeyJwk = keys.pubJwk;
 
-  // 4) Persist user record
+  // 4) Persist user record (NO role/banned — rules reject those)
   const userRef = doc(db, "users", uid);
   const userSnap = await getDoc(userRef);
   const deviceId = getDeviceId();
@@ -309,8 +313,6 @@ async function handleAccessCode(normalizedCode) {
       deviceId,
       publicKey: publicKeyJwk,
       codeHash,
-      role: "user",
-      banned: false,
       createdAt: serverTimestamp()
     });
   } else {
@@ -330,7 +332,11 @@ async function handleAccessCode(normalizedCode) {
 
   // 5) Mark code as used
   if (!codeData.usedBy) {
-    await setDoc(codeRef, { usedBy: uid, usedAt: serverTimestamp() }, { merge: true });
+    try {
+      await setDoc(codeRef, { usedBy: uid, usedAt: serverTimestamp() }, { merge: true });
+    } catch (e) {
+      console.warn("mark usedBy failed:", e.message);
+    }
   }
 
   // 6) Enter chat
@@ -345,7 +351,6 @@ async function handleAccessCode(normalizedCode) {
 
 /* ---------------- Conversation ---------------- */
 async function startConversation() {
-  // Live config listener (always)
   if (unsubConfig) unsubConfig();
   unsubConfig = onSnapshot(doc(db, "config", "main"), (snap) => {
     if (!snap.exists()) return;
@@ -371,7 +376,6 @@ async function startConversation() {
       announcement.hidden = true;
     }
 
-    // If the owner UID appears later, derive AES key
     if (cfg.ownerUid && !aesKey) {
       deriveAesFromOwner(cfg.ownerUid).catch((e) => {
         console.warn("owner key not ready:", e.message);
@@ -379,11 +383,10 @@ async function startConversation() {
       });
     }
   }, (err) => {
-    console.error(err);
+    console.warn("config listen:", err.message);
     setConnection("off", "Config error");
   });
 
-  // Live messages listener (always)
   if (unsubMessages) unsubMessages();
   const q = query(
     collection(db, "messages"),
@@ -407,11 +410,11 @@ async function startConversation() {
 
     if (renderedIds.size === 0) emptyState.classList.remove("is-hidden");
   }, (err) => {
-    console.error(err);
+    console.warn("messages listen:", err.message);
     setConnection("off", "Disconnected");
   });
 
-  // Try to derive AES key immediately (may fail if owner hasn't logged in yet)
+  // Try to derive AES key immediately
   try {
     const cfgSnap = await getDoc(doc(db, "config", "main"));
     if (cfgSnap.exists() && cfgSnap.data().ownerUid) {
@@ -426,9 +429,9 @@ async function startConversation() {
   }
 }
 
-async function deriveAesFromOwner(ownerUid) {
+async function deriveAesFromOwner(uid) {
   if (!privateKey) throw new Error("Private key not ready.");
-  const ownerSnap = await getDoc(doc(db, "users", ownerUid));
+  const ownerSnap = await getDoc(doc(db, "users", uid));
   if (!ownerSnap.exists() || !ownerSnap.data().publicKey) {
     throw new Error("Owner public key not published yet.");
   }
@@ -524,32 +527,28 @@ composerForm.addEventListener("submit", async (e) => {
     await addDoc(collection(db, "messages"), {
       senderUid: currentUser.uid,
       senderRole: "user",
+      recipientUid: ownerUid,
       ciphertext,
       iv,
       createdAt: serverTimestamp()
     });
   } catch (err) {
     console.error(err);
-    messageInput.value = saved; // restore on failure
+    messageInput.value = saved;
     showToast("Failed to send: " + err.message, true);
   }
 });
 
-/* ---------------- Auth listener (guarded) ---------------- */
+/* ---------------- Auth listener ---------------- */
 onAuthStateChanged(auth, (user) => {
   currentUser = user;
 
-  // Only react when a session is restored AND the user was already unlocking.
-  // If we're on the access screen and no code was submitted, stay there.
   if (!user) {
     showScreen("access");
     return;
   }
 
-  // If user is signed in but we never unlocked (no AES key), force back to access
-  // unless the unlock flow is currently in progress.
   if (!isUnlocking && !aesKey) {
-    // A stale session — sign out so the user can enter the code cleanly.
     signOut(auth).catch(() => {});
   }
 });
