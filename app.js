@@ -269,7 +269,7 @@ async function handleAccessCode(normalizedCode) {
   const uid = cred.user.uid;
   currentUser = cred.user;
 
-  // 2) Verify access code (auth context is now active)
+  // 2) Verify access code
   const codeRef = doc(db, "accessCodes", codeHash);
   let codeSnap;
   try {
@@ -302,7 +302,7 @@ async function handleAccessCode(normalizedCode) {
   privateKey   = await importPrivateJwk(keys.privJwk);
   publicKeyJwk = keys.pubJwk;
 
-  // 4) Persist user record (NO role/banned — rules reject those)
+  // 4) Persist user record (no role/banned)
   const userRef = doc(db, "users", uid);
   const userSnap = await getDoc(userRef);
   const deviceId = getDeviceId();
@@ -376,11 +376,14 @@ async function startConversation() {
       announcement.hidden = true;
     }
 
-    if (cfg.ownerUid && !aesKey) {
-      deriveAesFromOwner(cfg.ownerUid).catch((e) => {
-        console.warn("owner key not ready:", e.message);
-        setConnection("wait", "Waiting for owner");
-      });
+    if (cfg.ownerUid) {
+      ownerUid = cfg.ownerUid;
+      if (!aesKey) {
+        deriveAesFromOwner(cfg.ownerUid).catch((e) => {
+          console.warn("owner key not ready:", e.message);
+          setConnection("wait", "Waiting for owner");
+        });
+      }
     }
   }, (err) => {
     console.warn("config listen:", err.message);
@@ -414,11 +417,12 @@ async function startConversation() {
     setConnection("off", "Disconnected");
   });
 
-  // Try to derive AES key immediately
+  // Try derive AES key immediately
   try {
     const cfgSnap = await getDoc(doc(db, "config", "main"));
     if (cfgSnap.exists() && cfgSnap.data().ownerUid) {
-      await deriveAesFromOwner(cfgSnap.data().ownerUid);
+      ownerUid = cfgSnap.data().ownerUid;
+      await deriveAesFromOwner(ownerUid);
       setConnection("on", "Connected");
     } else {
       setConnection("wait", "Waiting for owner");
@@ -511,6 +515,7 @@ composerForm.addEventListener("submit", async (e) => {
   if (!currentUser) return;
   if (chatLocked) return showToast("Conversation is locked.", true);
   if (!aesKey)   return showToast("Waiting for the owner. Try again shortly.", true);
+  if (!ownerUid) return showToast("Waiting for the owner. Try again shortly.", true);
 
   const text = messageInput.value.trim();
   if (!text) return;
@@ -542,13 +547,5 @@ composerForm.addEventListener("submit", async (e) => {
 /* ---------------- Auth listener ---------------- */
 onAuthStateChanged(auth, (user) => {
   currentUser = user;
-
-  if (!user) {
-    showScreen("access");
-    return;
-  }
-
-  if (!isUnlocking && !aesKey) {
-    signOut(auth).catch(() => {});
-  }
+  if (!user) showScreen("access");
 });
